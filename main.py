@@ -29,6 +29,7 @@ from src.video_library import VideoLibraryError, resolve_safe, scan
 from src.zones import ZoneManager
 from src.analyzer import ZoneAnalyzer
 from src.notifier import Notifier
+from src import resultados_pendientes
 from src.visualizer import Visualizer
 
 
@@ -286,8 +287,26 @@ def _close_window_and_send(
     if resultado is None:
         return
 
-    if id_procesamiento is None or not notifier.send_resultado(id_procesamiento, resultado):
-        _log_fallback("resultado", {"id_procesamiento": id_procesamiento, **resultado.to_dict()}, log_cfg)
+    if id_procesamiento is None:
+        _log_fallback("resultado", {"id_procesamiento": None, **resultado.to_dict()}, log_cfg)
+        return
+
+    pendiente = None
+    if log_cfg.get("fallback_to_local_log", True):
+        try:
+            pendiente = resultados_pendientes.guardar(
+                notifier, log_cfg, id_procesamiento, resultado.to_dict()
+            )
+        except OSError:
+            logger.exception("No se pudo guardar la ventana en la cola local")
+
+    if notifier.send_resultado(id_procesamiento, resultado):
+        if pendiente is not None:
+            resultados_pendientes.retirar_confirmado(pendiente)
+    elif pendiente is not None:
+        logger.warning(f"Resultado pendiente de reenvío: {pendiente}")
+    else:
+        logger.error("Falló el envío de la ventana y no hay una copia local")
 
 
 def _log_fallback(kind: str, payload: dict, log_cfg: dict) -> None:
@@ -469,10 +488,11 @@ def main() -> None:
     )
 
     try:
-        if args.modo == "videos":
-            run_videos_mode(config, notifier)
-        else:
-            run_cameras_mode(config, notifier)
+        with resultados_pendientes.reenvio_automatico(notifier, logging_cfg):
+            if args.modo == "videos":
+                run_videos_mode(config, notifier)
+            else:
+                run_cameras_mode(config, notifier)
     except KeyboardInterrupt:
         logger.info("Detenido por el usuario")
 

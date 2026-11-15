@@ -42,6 +42,7 @@ notifier:
     crear_procesamiento: "/api/procesamientos"
     cerrar_procesamiento: "/api/procesamientos/{id}"
     resultado: "/api/procesamientos/{id}/resultados"
+    recuperar_resultado: "/api/procesamientos/{id}/resultados/recuperar"
     sincronizar_videos: "/api/videos/sincronizar"
     listar_pendientes: "/api/procesamientos/pendientes"
     iniciar_procesamiento: "/api/procesamientos/{id}/iniciar"

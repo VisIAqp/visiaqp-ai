@@ -177,15 +177,11 @@ Si la creación falla, el motor sigue procesando: cada resultado se guarda en el
 
 ### Respaldo local
 
-Si una llamada al backend falla tras los reintentos configurados (o no hay `id_procesamiento` para asociar un resultado), el dato se guarda en `data/logs/fallback_YYYYMMDD.jsonl`, una línea por registro:
+Con `logging.fallback_to_local_log` activo, el motor guarda cada ventana de medición en un archivo JSONL bajo `data/logs/resultados_pendientes/` antes de enviarla. Los archivos quedan separados por `API_BASE_URL` y se retiran al recibir el identificador del resultado guardado.
 
-```json
-{"tipo": "creacion_procesamiento", "payload": { "...": "..." }}
-{"tipo": "resultado", "payload": { "...": "..." }}
-{"tipo": "cierre_procesamiento", "payload": { "...": "..." }}
-```
+Los modos `camaras` y `videos` reintentan la entrega en segundo plano cada cinco segundos, incluidas las ventanas pendientes de una ejecución anterior. La API conserva la clave original de cada ventana y acepta recuperarla aunque su procesamiento esté cerrado. Los rechazos definitivos se conservan en `rechazados/` para revisión.
 
-El campo `tipo` permite identificar y reenviar cada dato al endpoint correcto más adelante.
+Los fallos de cierre y los resultados sin un procesamiento asociado quedan como diagnóstico en `fallback_*.jsonl`. El reenvío automático lee la nueva cola de ventanas.
 
 ## Solución de problemas
 
