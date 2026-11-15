@@ -58,7 +58,11 @@ def load_config(env: str = "dev", config_dir: str = "config") -> dict:
     with open(env_path, "r", encoding="utf-8") as f:
         overrides = yaml.safe_load(f) or {}
 
-    return _deep_merge(base, overrides)
+    config = _deep_merge(base, overrides)
+    tracker_cfg = config.get("tracker", {})
+    if "config_file" in tracker_cfg:
+        tracker_cfg["config_file"] = str((base_path.parent / tracker_cfg["config_file"]).resolve())
+    return config
 
 
 def load_cameras(config: dict, notifier: Notifier) -> list[dict] | None:
@@ -191,8 +195,8 @@ def process_camera(
             weights_path=model_cfg['weights_path'], device=model_cfg['device'],
             confidence_threshold=model_cfg['confidence_threshold'],
             iou_threshold=model_cfg['iou_threshold'], classes=model_cfg['classes'],
-            algorithm=tracker_cfg['algorithm'], track_thresh=tracker_cfg['track_thresh'],
-            track_buffer=tracker_cfg['track_buffer'], match_thresh=tracker_cfg['match_thresh'],
+            algorithm=tracker_cfg.get('algorithm', 'bytetrack'),
+            tracker_config=tracker_cfg.get('config_file'),
         )
         zone_manager = ZoneManager.from_config(camera_config)
         # El intervalo por cámara define la ventana de reporte; target_fps

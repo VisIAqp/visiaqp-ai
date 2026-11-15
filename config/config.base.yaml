@@ -8,10 +8,7 @@ model:
     - 0
 
 tracker:
-  algorithm: "bytetrack"
-  track_thresh: 0.5
-  track_buffer: 30
-  match_thresh: 0.8
+  config_file: "bytetrack.visiaqp.yaml"
 
 processing:
   resize_width: 960

@@ -117,6 +117,8 @@ copy .env.template .env             # Linux/macOS: cp .env.template .env
 
 El entorno activo se selecciona con `VISIAQP_ENV` en `.env`.
 
+Los ajustes de ByteTrack se editan en `config/bytetrack.visiaqp.yaml`. El valor de `tracker.config_file` se resuelve desde la carpeta de configuración y puede sobrescribirse por entorno. Reinicia el motor para cargar los cambios. `model.confidence_threshold` controla el filtro de YOLO antes del seguimiento.
+
 ### Fuentes de video soportadas
 
 ```yaml
