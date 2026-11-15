@@ -6,7 +6,7 @@ import pytest
 
 import main
 from src.video_source import VideoSource, ErrorTransmision
-from src.supervisor import supervisar
+from src.supervisor import SALIDA_RESERVA_NO_CONFIRMADA, supervisar, trabajador_camara
 
 
 class Captura:
@@ -124,6 +124,26 @@ def test_fallo_de_catalogo_no_detiene_camaras_y_cambio_reinicia_solo_la_afectada
     assert [p.args[0]['id_camara'] for p in contexto.creados] == [1, 2, 1]
 
 
+@pytest.mark.parametrize('espera', [0, 5])
+def test_supervisor_libera_cupo_y_reintenta_reserva_despues_de_otras_camaras(monkeypatch, espera):
+    contexto = Contexto()
+    ahora = 0
+
+    def avanzar(segundos):
+        nonlocal ahora
+        ahora += segundos
+        proceso = contexto.creados[-1]
+        proceso.vivo = False
+        if proceso.args[0]['id_camara'] == 1:
+            proceso.exitcode = SALIDA_RESERVA_NO_CONFIRMADA
+
+    monkeypatch.setattr('src.supervisor.time.monotonic', lambda: ahora)
+    monkeypatch.setattr('src.supervisor.time.sleep', avanzar)
+    config = {'multicamara': {'max_camaras': 1, 'actualizar_seg': 10, 'reintento_seg': espera}}
+    supervisar(config, None, lambda *a: [camara(1), camara(2)], contexto=contexto, max_cycles=3)
+    assert [p.args[0]['id_camara'] for p in contexto.creados] == [1, 2, 1]
+
+
 def test_reserva_rechazada_no_carga_modelo_ni_abre_fuente(monkeypatch):
     class Notificador:
         def create_procesamiento(self, payload):
@@ -132,6 +152,17 @@ def test_reserva_rechazada_no_carga_modelo_ni_abre_fuente(monkeypatch):
         pytest.fail('No debe cargarse el modelo sin reserva')
     monkeypatch.setattr(main, 'PedestrianTracker', prohibido)
     assert main.process_camera(camara(1), {}, Notificador()) == 'reserva_no_confirmada'
+
+
+def test_trabajador_sale_al_no_confirmar_la_reserva(monkeypatch):
+    class Parada(threading.Event):
+        def wait(self, timeout=None):
+            pytest.fail('El hijo debe salir y dejar el reintento al supervisor')
+
+    monkeypatch.setattr(main, 'process_camera', lambda *a, **k: 'reserva_no_confirmada')
+    with pytest.raises(SystemExit) as error:
+        trabajador_camara(camara(1), {}, None, Parada())
+    assert error.value.code == SALIDA_RESERVA_NO_CONFIRMADA
 
 
 def test_error_al_cargar_modelo_cierra_procesamiento_reclamado(monkeypatch):
@@ -155,7 +186,6 @@ def test_error_al_cargar_modelo_cierra_procesamiento_reclamado(monkeypatch):
 
 
 def test_trabajador_reconecta_transmision_y_no_repite_archivo(monkeypatch):
-    from src.supervisor import trabajador_camara
     parada = threading.Event()
     llamadas = []
     def procesar(*a, **k):
@@ -212,7 +242,6 @@ def test_captura_que_no_cierra_exige_reinicio_de_proceso():
 
 
 def test_trabajador_sale_si_captura_no_responde_para_que_supervisor_lo_recree(monkeypatch):
-    from src.supervisor import trabajador_camara
     monkeypatch.setattr(main, 'process_camera', lambda *a, **k: 'reiniciar_proceso')
     with pytest.raises(SystemExit) as error:
         trabajador_camara(camara(1), {}, None, threading.Event())

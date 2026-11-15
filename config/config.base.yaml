@@ -20,7 +20,7 @@ processing:
   max_gap_seconds: 5
 
 multicamara:
-  max_camaras: 2
+  max_camaras: 3
   actualizar_seg: 10
   reintento_seg: 5
   actividad_seg: 10
