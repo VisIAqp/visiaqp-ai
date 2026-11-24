@@ -3,22 +3,28 @@ import threading
 
 import numpy as np
 import pytest
+import cv2
 
 import main
-from src.video_source import VideoSource, ErrorTransmision
+from src.video_source import VideoSource, ErrorLecturaVideo, ErrorTransmision
 from src.supervisor import SALIDA_REINTENTAR, SALIDA_RESERVA_NO_CONFIRMADA, supervisar, trabajador_camara
 
 
 class Captura:
-    def __init__(self):
+    def __init__(self, total_frames=0):
         self.cola = queue.Queue()
         self.abierta = True
+        self.total_frames = total_frames
 
     def isOpened(self):
         return self.abierta
 
-    def get(self, _):
-        return 30
+    def get(self, propiedad):
+        if propiedad == cv2.CAP_PROP_FPS:
+            return 30
+        if propiedad == cv2.CAP_PROP_FRAME_COUNT:
+            return self.total_frames
+        return 0
 
     def read(self):
         try:
@@ -55,8 +61,9 @@ def test_captura_en_vivo_descarta_frames_pendientes_y_no_confunde_caida_con_fin(
     assert not captura.abierta
 
 
-def test_archivo_usa_tiempo_de_contenido_y_termina_sin_error(monkeypatch):
-    captura = Captura()
+@pytest.mark.parametrize('total_frames', [0, 12])
+def test_archivo_usa_tiempo_de_contenido_y_termina_sin_error(monkeypatch, total_frames):
+    captura = Captura(total_frames)
     for valor in range(12):
         captura.cola.put(imagen(valor))
     captura.cola.put(None)
@@ -65,6 +72,38 @@ def test_archivo_usa_tiempo_de_contenido_y_termina_sin_error(monkeypatch):
         lecturas = list(fuente.frames())
     assert [t for _, t in lecturas] == pytest.approx([0.2, 0.4])
     assert not captura.abierta
+
+
+def test_archivo_vacio_no_termina_con_exito(monkeypatch):
+    captura = Captura()
+    captura.cola.put(None)
+    monkeypatch.setattr('src.video_source.cv2.VideoCapture', lambda *a: captura)
+    with VideoSource('video.mp4') as fuente, pytest.raises(ErrorLecturaVideo, match='ninguna imagen'):
+        list(fuente.frames())
+    assert not captura.abierta
+
+
+def test_archivo_interrumpido_conserva_lecturas_ya_entregadas(monkeypatch):
+    captura = Captura(total_frames=60)
+    captura.cola.put(imagen(1))
+    captura.cola.put(None)
+    monkeypatch.setattr('src.video_source.cv2.VideoCapture', lambda *a: captura)
+    with VideoSource('video.mp4') as fuente:
+        lecturas = fuente.frames()
+        assert next(lecturas)[1] == pytest.approx(1 / 30)
+        with pytest.raises(ErrorLecturaVideo, match='1 de 60 imágenes'):
+            next(lecturas)
+    assert not captura.abierta
+
+
+def test_archivo_mas_corto_que_el_intervalo_de_muestreo_entrega_una_imagen(monkeypatch):
+    captura = Captura(total_frames=1)
+    captura.cola.put(imagen(1))
+    captura.cola.put(None)
+    monkeypatch.setattr('src.video_source.cv2.VideoCapture', lambda *a: captura)
+    with VideoSource('video.mp4', target_fps=5) as fuente:
+        lecturas = list(fuente.frames())
+    assert [t for _, t in lecturas] == pytest.approx([1 / 30])
 
 
 class Proceso:

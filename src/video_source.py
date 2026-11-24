@@ -2,6 +2,7 @@
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from math import ceil, isfinite
 from typing import Iterator
 
 import cv2
@@ -19,6 +20,10 @@ class ErrorTransmision(RuntimeError):
 
 class CapturaBloqueada(ErrorTransmision):
     """El proceso debe terminar para liberar una captura que no responde."""
+
+
+class ErrorLecturaVideo(RuntimeError):
+    """El archivo no entregó imágenes válidas o se interrumpió antes del fin esperado."""
 
 
 class VideoSource:
@@ -59,10 +64,10 @@ class VideoSource:
             self.cap.release()
             raise ErrorTransmision("No se pudo abrir la fuente de video")
         self.source_fps = self.cap.get(cv2.CAP_PROP_FPS) or 0.0
-        self.frame_skip = max(1, round(self.source_fps / target_fps)) if target_fps and self.source_fps > 0 else 1
-        if not self.is_live and self.source_fps <= 0:
+        if not self.is_live and (not isfinite(self.source_fps) or self.source_fps <= 0):
             self.cap.release()
             raise ValueError("El archivo no informa FPS: no se puede determinar su tiempo de evento")
+        self.frame_skip = max(1, round(self.source_fps / target_fps)) if target_fps and self.source_fps > 0 else 1
         if self.is_live:
             self._lector = threading.Thread(target=self._capturar, daemon=True)
             self._lector.start()
@@ -95,17 +100,43 @@ class VideoSource:
             return frame_count / self.source_fps
         return time.monotonic() - start_monotonic
 
+    def _frames_archivo(self) -> Iterator[tuple[np.ndarray, float]]:
+        total = self.cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        esperados = int(total) if total and isfinite(total) and total > 0 else 0
+        contador = 0
+        ultima_antes_del_muestreo = None
+        while not self.stop_event.is_set():
+            ret, frame = self.cap.read()
+            if not ret:
+                break
+            if frame is None or not frame.size:
+                raise ErrorLecturaVideo("El archivo entregó una imagen vacía durante la lectura")
+            contador += 1
+            if contador < self.frame_skip:
+                ultima_antes_del_muestreo = frame
+            elif contador % self.frame_skip == 0:
+                ultima_antes_del_muestreo = None
+                yield self._resize(frame), contador / self.source_fps
+
+        if self.stop_event.is_set():
+            return
+        if contador == 0:
+            raise ErrorLecturaVideo("No se pudo decodificar ninguna imagen del archivo")
+        if esperados:
+            # El contenedor puede estimar el total. Admitir pequeñas diferencias.
+            tolerancia = min(ceil(self.source_fps / 2), esperados // 100)
+            if esperados - contador > tolerancia:
+                raise ErrorLecturaVideo(
+                    f"La lectura terminó antes del final esperado del archivo "
+                    f"({contador} de {esperados} imágenes declaradas)"
+                )
+        if ultima_antes_del_muestreo is not None:
+            yield self._resize(ultima_antes_del_muestreo), contador / self.source_fps
+
     def frames(self) -> Iterator[tuple[np.ndarray, float]]:
         try:
             if not self.is_live:
-                contador = 0
-                while not self.stop_event.is_set():
-                    ret, frame = self.cap.read()
-                    if not ret:
-                        break
-                    contador += 1
-                    if contador % self.frame_skip == 0:
-                        yield self._resize(frame), contador / self.source_fps
+                yield from self._frames_archivo()
                 return
             secuencia = 0
             siguiente = 0.0
