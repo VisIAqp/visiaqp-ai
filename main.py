@@ -173,7 +173,7 @@ def process_camera(
     ultima_actividad = inicio
     intervalo_actividad = config.get('multicamara', {}).get('actividad_seg', 10)
     ultima_muestra = None
-    fin_bloque = None
+    fin_minuto = None
     try:
         if not camera_config.get('zone_polygon'):
             raise ValueError('La cámara necesita un polígono de análisis')
@@ -204,8 +204,8 @@ def process_camera(
             tracker_config=tracker_cfg.get('config_file'),
         )
         zone_manager = ZoneManager.from_config(camera_config)
-        # El intervalo por cámara define la ventana de reporte; target_fps
-        # controla por separado la frecuencia de análisis de imágenes.
+        # El intervalo de reporte puede cerrar antes del minuto en vivo.
+        # target_fps controla por separado la frecuencia de análisis de imágenes.
         ventana = camera_config.get('intervalo_muestreo_seg', config['analysis']['window_seconds'])
         analyzer = ZoneAnalyzer(id_zona=id_zona, window_seconds=ventana)
         vis_cfg = config.get('visualizer', {})
@@ -228,11 +228,13 @@ def process_camera(
                 if en_vivo and ultima_muestra and (event_time - ultima_muestra).total_seconds() > processing_cfg.get('max_gap_seconds', 5):
                     _close_window_and_send(analyzer, tracker, id_camara, id_procesamiento, notifier, log_cfg)
                     tracker.reset()
-                if en_vivo and (fin_bloque is None or event_time >= fin_bloque):
+                if en_vivo and (fin_minuto is None or event_time >= fin_minuto):
                     if analyzer.has_pending_samples():
-                        _close_window_and_send(analyzer, tracker, id_camara, id_procesamiento, notifier, log_cfg)
-                    inicio_bloque = event_time.replace(minute=event_time.minute // 5 * 5, second=0, microsecond=0)
-                    fin_bloque = inicio_bloque + timedelta(minutes=5)
+                        # La muestra anterior rige hasta el límite si no hubo un corte.
+                        _close_window_and_send(
+                            analyzer, tracker, id_camara, id_procesamiento, notifier, log_cfg, fin=fin_minuto,
+                        )
+                    fin_minuto = event_time.replace(second=0, microsecond=0) + timedelta(minutes=1)
                 tracked = tracker.track(frame)
                 h, w = frame.shape[:2]
                 en_zona = zone_manager.filter_detections_in_zone(tracked, w, h)
@@ -292,9 +294,11 @@ def _close_window_and_send(
     id_procesamiento: int | None,
     notifier: Notifier,
     log_cfg: dict,
+    *,
+    fin: datetime | None = None,
 ) -> None:
     """Cierra la ventana actual y envía el ResultadoDeteccion crudo resultante."""
-    resultado = analyzer.close_window(id_camara)
+    resultado = analyzer.close_window(id_camara, fin=fin)
     tracker.reset_window()
 
     if resultado is None:
