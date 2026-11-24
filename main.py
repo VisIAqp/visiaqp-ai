@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from src.tracker import PedestrianTracker
-from src.video_source import VideoSource, CapturaBloqueada, ahora_lima
+from src.video_source import VideoSource, CapturaBloqueada, ErrorTransmision, ahora_lima
 from src.video_library import VideoLibraryError, resolve_safe, scan
 from src.zones import ZoneManager
 from src.analyzer import ZoneAnalyzer
@@ -128,18 +128,21 @@ def _mensaje_error_publico(error: Exception, source, alias: str | None) -> str:
 
 def _close_procesamiento(
     notifier: Notifier, id_procesamiento: int, estado: str, mensaje_error: str | None, log_cfg: dict,
+    *, codigo_error: str | None = None,
 ) -> None:
     """Cierra el procesamiento en el backend; si falla, deja rastro en el fallback local."""
     cerrado = notifier.close_procesamiento(id_procesamiento, {
         "estado": estado,
         "fecha_fin_proceso": ahora_lima().isoformat(),
         "mensaje_error": mensaje_error,
+        **({"codigo_error": codigo_error} if codigo_error else {}),
     })
     if not cerrado:
         _log_fallback("cierre_procesamiento", {
             "id_procesamiento": id_procesamiento,
             "estado": estado,
             "mensaje_error": mensaje_error,
+            **({"codigo_error": codigo_error} if codigo_error else {}),
         }, log_cfg)
 
 
@@ -162,11 +165,13 @@ def process_camera(
     id_procesamiento = id_procesamiento_existente
     tracker = visualizer = analyzer = None
     estado_final, mensaje_error = 'completado', None
+    codigo_error = None
     reiniciar_proceso = False
     en_vivo = VideoSource.es_fuente_en_vivo(source)
     inicio = time.monotonic()
     frames = 0
     ultima_actividad = inicio
+    intervalo_actividad = config.get('multicamara', {}).get('actividad_seg', 10)
     ultima_muestra = None
     fin_bloque = None
     try:
@@ -235,7 +240,7 @@ def process_camera(
                 ultima_muestra = event_time
                 frames += 1
                 ahora = time.monotonic()
-                if ahora - ultima_actividad >= config.get('multicamara', {}).get('actividad_seg', 10):
+                if (en_vivo and frames == 1) or ahora - ultima_actividad >= intervalo_actividad:
                     datos = {
                         'ultima_muestra': event_time.isoformat(),
                         'fps_procesamiento': frames / max(ahora - inicio, 0.001),
@@ -261,6 +266,8 @@ def process_camera(
     except Exception as error:
         reiniciar_proceso = isinstance(error, CapturaBloqueada)
         estado_final = 'error'
+        if en_vivo and not stop_event.is_set() and isinstance(error, ErrorTransmision):
+            codigo_error = 'sin_senal'
         mensaje_error = _mensaje_error_publico(error, source, camera_config.get('nombre_archivo') or 'fuente configurada')
         logger.error(f'{nombre}: {mensaje_error}')
     finally:
@@ -272,7 +279,9 @@ def process_camera(
         if visualizer:
             visualizer.close()
         if id_procesamiento is not None:
-            _close_procesamiento(notifier, id_procesamiento, estado_final, mensaje_error, log_cfg)
+            _close_procesamiento(
+                notifier, id_procesamiento, estado_final, mensaje_error, log_cfg, codigo_error=codigo_error,
+            )
     return 'reiniciar_proceso' if reiniciar_proceso else estado_final
 
 

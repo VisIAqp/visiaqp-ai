@@ -6,7 +6,7 @@ import pytest
 
 import main
 from src.video_source import VideoSource, ErrorTransmision
-from src.supervisor import SALIDA_RESERVA_NO_CONFIRMADA, supervisar, trabajador_camara
+from src.supervisor import SALIDA_REINTENTAR, SALIDA_RESERVA_NO_CONFIRMADA, supervisar, trabajador_camara
 
 
 class Captura:
@@ -125,7 +125,8 @@ def test_fallo_de_catalogo_no_detiene_camaras_y_cambio_reinicia_solo_la_afectada
 
 
 @pytest.mark.parametrize('espera', [0, 5])
-def test_supervisor_libera_cupo_y_reintenta_reserva_despues_de_otras_camaras(monkeypatch, espera):
+@pytest.mark.parametrize('codigo_salida', [SALIDA_RESERVA_NO_CONFIRMADA, SALIDA_REINTENTAR])
+def test_supervisor_libera_cupo_y_reintenta_despues_de_otras_camaras(monkeypatch, espera, codigo_salida):
     contexto = Contexto()
     ahora = 0
 
@@ -135,7 +136,7 @@ def test_supervisor_libera_cupo_y_reintenta_reserva_despues_de_otras_camaras(mon
         proceso = contexto.creados[-1]
         proceso.vivo = False
         if proceso.args[0]['id_camara'] == 1:
-            proceso.exitcode = SALIDA_RESERVA_NO_CONFIRMADA
+            proceso.exitcode = codigo_salida
 
     monkeypatch.setattr('src.supervisor.time.monotonic', lambda: ahora)
     monkeypatch.setattr('src.supervisor.time.sleep', avanzar)
@@ -185,18 +186,17 @@ def test_error_al_cargar_modelo_cierra_procesamiento_reclamado(monkeypatch):
     assert notificador.cierres[0][1]['estado'] == 'error'
 
 
-def test_trabajador_reconecta_transmision_y_no_repite_archivo(monkeypatch):
+def test_trabajador_delega_reconexion_y_no_repite_archivo(monkeypatch):
     parada = threading.Event()
     llamadas = []
     def procesar(*a, **k):
         llamadas.append(1)
-        if len(llamadas) == 2:
-            parada.set()
         return 'error'
     monkeypatch.setattr(main, 'process_camera', procesar)
-    trabajador_camara(camara(1), {'multicamara': {'reintento_seg': 0}}, None, parada)
-    assert len(llamadas) == 2
-    parada.clear()
+    with pytest.raises(SystemExit) as error:
+        trabajador_camara(camara(1), {}, None, parada)
+    assert error.value.code == SALIDA_REINTENTAR
+    assert len(llamadas) == 1
     llamadas.clear()
     trabajador_camara({**camara(1), 'source': 'video.mp4'}, {}, None, parada)
     assert len(llamadas) == 1
@@ -222,6 +222,7 @@ def test_fallo_de_lectura_en_vivo_cierra_con_error(monkeypatch):
     config['visualizer']['enabled'] = False
     assert main.process_camera({**camara(1), 'source': 0}, config, notificador) == 'error'
     assert notificador.cierres[0]['estado'] == 'error'
+    assert notificador.cierres[0]['codigo_error'] == 'sin_senal'
     assert 'transmisión' in notificador.cierres[0]['mensaje_error']
 
 
