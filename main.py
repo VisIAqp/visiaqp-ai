@@ -192,13 +192,16 @@ def process_camera(
                 logger.warning(f'{nombre}: reserva no confirmada; se omite esta ejecución')
                 return 'reserva_no_confirmada'
         model_cfg, tracker_cfg = config['model'], config['tracker']
+        umbral_confianza = camera_config.get('umbral_confianza')
+        if umbral_confianza is None:
+            umbral_confianza = model_cfg['confidence_threshold']
         processing_cfg = config['processing']
         if str(model_cfg['device']).startswith('cpu'):
             import torch
             torch.set_num_threads(processing_cfg.get('cpu_threads', 2))
         tracker = PedestrianTracker(
             weights_path=model_cfg['weights_path'], device=model_cfg['device'],
-            confidence_threshold=model_cfg['confidence_threshold'],
+            confidence_threshold=umbral_confianza,
             iou_threshold=model_cfg['iou_threshold'], classes=model_cfg['classes'],
             algorithm=tracker_cfg.get('algorithm', 'bytetrack'),
             tracker_config=tracker_cfg.get('config_file'),
