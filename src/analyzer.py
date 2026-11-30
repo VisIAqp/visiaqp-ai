@@ -105,7 +105,7 @@ class ZoneAnalyzer:
             return False
         return (now - self._window_start) >= timedelta(seconds=self.window_seconds)
 
-    def close_window(self, id_camara: int | None) -> ResultadoDeteccion | None:
+    def close_window(self, id_camara: int | None, *, fin: datetime | None = None) -> ResultadoDeteccion | None:
         """
         Cierra la ventana actual, construye el ResultadoDeteccion crudo
         de esa ventana, y reinicia el estado para la siguiente.
@@ -118,16 +118,22 @@ class ZoneAnalyzer:
             return None
 
         periodo_inicio = self._window_start
-        periodo_fin = self._samples[-1].timestamp
+        ultima = self._samples[-1]
+        periodo_fin = fin if fin is not None else ultima.timestamp
+        if periodo_fin < ultima.timestamp:
+            raise ValueError("El fin de la ventana no puede ser anterior a la última muestra")
         avg_conf = sum(s.avg_confidence for s in self._samples) / len(self._samples)
 
         # Aproximación por escalones: cada lectura rige hasta la siguiente.
         # Se usa tiempo del evento, no velocidad de inferencia ni número de frames.
         segundos = (periodo_fin - periodo_inicio).total_seconds()
+        # La API guarda segundos con cuatro decimales.
+        duracion_medible = segundos >= 0.00005
         personas_segundo = sum(
             anterior.count_in_zone * (actual.timestamp - anterior.timestamp).total_seconds()
             for anterior, actual in zip(self._samples, self._samples[1:])
         )
+        personas_segundo += ultima.count_in_zone * (periodo_fin - ultima.timestamp).total_seconds()
         resultado = ResultadoDeteccion(
             id_zona=self.id_zona,
             id_camara=id_camara,
@@ -135,9 +141,9 @@ class ZoneAnalyzer:
             periodo_fin=periodo_fin.isoformat(),
             cantidad_peatones=len(self._ids_en_zona),
             confianza_promedio=avg_conf,
-            promedio_presentes=personas_segundo / segundos if segundos > 0 else None,
-            max_presentes=max(s.count_in_zone for s in self._samples) if segundos > 0 else None,
-            segundos_observados=segundos if segundos > 0 else None,
+            promedio_presentes=personas_segundo / segundos if duracion_medible else None,
+            max_presentes=max(s.count_in_zone for s in self._samples) if duracion_medible else None,
+            segundos_observados=segundos if duracion_medible else None,
         )
 
         logger.info(

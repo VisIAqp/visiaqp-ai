@@ -24,11 +24,12 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from src.tracker import PedestrianTracker
-from src.video_source import VideoSource, CapturaBloqueada
+from src.video_source import VideoSource, CapturaBloqueada, ErrorTransmision, ahora_lima
 from src.video_library import VideoLibraryError, resolve_safe, scan
 from src.zones import ZoneManager
 from src.analyzer import ZoneAnalyzer
 from src.notifier import Notifier
+from src import resultados_pendientes
 from src.visualizer import Visualizer
 
 
@@ -57,7 +58,11 @@ def load_config(env: str = "dev", config_dir: str = "config") -> dict:
     with open(env_path, "r", encoding="utf-8") as f:
         overrides = yaml.safe_load(f) or {}
 
-    return _deep_merge(base, overrides)
+    config = _deep_merge(base, overrides)
+    tracker_cfg = config.get("tracker", {})
+    if "config_file" in tracker_cfg:
+        tracker_cfg["config_file"] = str((base_path.parent / tracker_cfg["config_file"]).resolve())
+    return config
 
 
 def load_cameras(config: dict, notifier: Notifier) -> list[dict] | None:
@@ -95,7 +100,7 @@ def _resolve_event_start(camera_config: dict, is_live: bool, nombre: str) -> dat
       - archivo sin `event_start`: se asume ahora (con advertencia).
     """
     if is_live:
-        return datetime.now()
+        return ahora_lima()
 
     raw = camera_config.get("event_start")
     if raw is None:
@@ -103,7 +108,7 @@ def _resolve_event_start(camera_config: dict, is_live: bool, nombre: str) -> dat
             f"{nombre}: archivo de video sin 'event_start'; "
             f"se asume que el evento ocurre ahora. Defínelo para registrar la fecha real."
         )
-        return datetime.now()
+        return ahora_lima()
 
     if isinstance(raw, datetime):
         return raw
@@ -123,18 +128,21 @@ def _mensaje_error_publico(error: Exception, source, alias: str | None) -> str:
 
 def _close_procesamiento(
     notifier: Notifier, id_procesamiento: int, estado: str, mensaje_error: str | None, log_cfg: dict,
+    *, codigo_error: str | None = None,
 ) -> None:
     """Cierra el procesamiento en el backend; si falla, deja rastro en el fallback local."""
     cerrado = notifier.close_procesamiento(id_procesamiento, {
         "estado": estado,
-        "fecha_fin_proceso": datetime.now().isoformat(),
+        "fecha_fin_proceso": ahora_lima().isoformat(),
         "mensaje_error": mensaje_error,
+        **({"codigo_error": codigo_error} if codigo_error else {}),
     })
     if not cerrado:
         _log_fallback("cierre_procesamiento", {
             "id_procesamiento": id_procesamiento,
             "estado": estado,
             "mensaje_error": mensaje_error,
+            **({"codigo_error": codigo_error} if codigo_error else {}),
         }, log_cfg)
 
 
@@ -157,12 +165,15 @@ def process_camera(
     id_procesamiento = id_procesamiento_existente
     tracker = visualizer = analyzer = None
     estado_final, mensaje_error = 'completado', None
+    codigo_error = None
     reiniciar_proceso = False
     en_vivo = VideoSource.es_fuente_en_vivo(source)
     inicio = time.monotonic()
     frames = 0
     ultima_actividad = inicio
+    intervalo_actividad = config.get('multicamara', {}).get('actividad_seg', 10)
     ultima_muestra = None
+    fin_minuto = None
     try:
         if not camera_config.get('zone_polygon'):
             raise ValueError('La cámara necesita un polígono de análisis')
@@ -174,25 +185,30 @@ def process_camera(
                 'tipo_fuente': 'stream' if en_vivo else 'video',
                 'ruta_archivo': None if en_vivo else str(source),
                 'fecha_captura_inicio': _resolve_event_start(camera_config, en_vivo, nombre).isoformat(),
+                **({'firma_captura': camera_config['firma_captura']}
+                   if en_vivo and camera_config.get('firma_captura') else {}),
             })
             if id_procesamiento is None:
                 logger.warning(f'{nombre}: reserva no confirmada; se omite esta ejecución')
                 return 'reserva_no_confirmada'
         model_cfg, tracker_cfg = config['model'], config['tracker']
+        umbral_confianza = camera_config.get('umbral_confianza')
+        if umbral_confianza is None:
+            umbral_confianza = model_cfg['confidence_threshold']
         processing_cfg = config['processing']
         if str(model_cfg['device']).startswith('cpu'):
             import torch
             torch.set_num_threads(processing_cfg.get('cpu_threads', 2))
         tracker = PedestrianTracker(
             weights_path=model_cfg['weights_path'], device=model_cfg['device'],
-            confidence_threshold=model_cfg['confidence_threshold'],
+            confidence_threshold=umbral_confianza,
             iou_threshold=model_cfg['iou_threshold'], classes=model_cfg['classes'],
-            algorithm=tracker_cfg['algorithm'], track_thresh=tracker_cfg['track_thresh'],
-            track_buffer=tracker_cfg['track_buffer'], match_thresh=tracker_cfg['match_thresh'],
+            algorithm=tracker_cfg.get('algorithm', 'bytetrack'),
+            tracker_config=tracker_cfg.get('config_file'),
         )
         zone_manager = ZoneManager.from_config(camera_config)
-        # El intervalo por cámara define la ventana de reporte; target_fps
-        # controla por separado la frecuencia de análisis de imágenes.
+        # El intervalo de reporte puede cerrar antes del minuto en vivo.
+        # target_fps controla por separado la frecuencia de análisis de imágenes.
         ventana = camera_config.get('intervalo_muestreo_seg', config['analysis']['window_seconds'])
         analyzer = ZoneAnalyzer(id_zona=id_zona, window_seconds=ventana)
         vis_cfg = config.get('visualizer', {})
@@ -215,6 +231,13 @@ def process_camera(
                 if en_vivo and ultima_muestra and (event_time - ultima_muestra).total_seconds() > processing_cfg.get('max_gap_seconds', 5):
                     _close_window_and_send(analyzer, tracker, id_camara, id_procesamiento, notifier, log_cfg)
                     tracker.reset()
+                if en_vivo and (fin_minuto is None or event_time >= fin_minuto):
+                    if analyzer.has_pending_samples():
+                        # La muestra anterior rige hasta el límite si no hubo un corte.
+                        _close_window_and_send(
+                            analyzer, tracker, id_camara, id_procesamiento, notifier, log_cfg, fin=fin_minuto,
+                        )
+                    fin_minuto = event_time.replace(second=0, microsecond=0) + timedelta(minutes=1)
                 tracked = tracker.track(frame)
                 h, w = frame.shape[:2]
                 en_zona = zone_manager.filter_detections_in_zone(tracked, w, h)
@@ -222,7 +245,7 @@ def process_camera(
                 ultima_muestra = event_time
                 frames += 1
                 ahora = time.monotonic()
-                if ahora - ultima_actividad >= config.get('multicamara', {}).get('actividad_seg', 10):
+                if (en_vivo and frames == 1) or ahora - ultima_actividad >= intervalo_actividad:
                     datos = {
                         'ultima_muestra': event_time.isoformat(),
                         'fps_procesamiento': frames / max(ahora - inicio, 0.001),
@@ -248,6 +271,8 @@ def process_camera(
     except Exception as error:
         reiniciar_proceso = isinstance(error, CapturaBloqueada)
         estado_final = 'error'
+        if en_vivo and not stop_event.is_set() and isinstance(error, ErrorTransmision):
+            codigo_error = 'sin_senal'
         mensaje_error = _mensaje_error_publico(error, source, camera_config.get('nombre_archivo') or 'fuente configurada')
         logger.error(f'{nombre}: {mensaje_error}')
     finally:
@@ -259,7 +284,9 @@ def process_camera(
         if visualizer:
             visualizer.close()
         if id_procesamiento is not None:
-            _close_procesamiento(notifier, id_procesamiento, estado_final, mensaje_error, log_cfg)
+            _close_procesamiento(
+                notifier, id_procesamiento, estado_final, mensaje_error, log_cfg, codigo_error=codigo_error,
+            )
     return 'reiniciar_proceso' if reiniciar_proceso else estado_final
 
 
@@ -270,16 +297,36 @@ def _close_window_and_send(
     id_procesamiento: int | None,
     notifier: Notifier,
     log_cfg: dict,
+    *,
+    fin: datetime | None = None,
 ) -> None:
     """Cierra la ventana actual y envía el ResultadoDeteccion crudo resultante."""
-    resultado = analyzer.close_window(id_camara)
+    resultado = analyzer.close_window(id_camara, fin=fin)
     tracker.reset_window()
 
     if resultado is None:
         return
 
-    if id_procesamiento is None or not notifier.send_resultado(id_procesamiento, resultado):
-        _log_fallback("resultado", {"id_procesamiento": id_procesamiento, **resultado.to_dict()}, log_cfg)
+    if id_procesamiento is None:
+        _log_fallback("resultado", {"id_procesamiento": None, **resultado.to_dict()}, log_cfg)
+        return
+
+    pendiente = None
+    if log_cfg.get("fallback_to_local_log", True):
+        try:
+            pendiente = resultados_pendientes.guardar(
+                notifier, log_cfg, id_procesamiento, resultado.to_dict()
+            )
+        except OSError:
+            logger.exception("No se pudo guardar la ventana en la cola local")
+
+    if notifier.send_resultado(id_procesamiento, resultado):
+        if pendiente is not None:
+            resultados_pendientes.retirar_confirmado(pendiente)
+    elif pendiente is not None:
+        logger.warning(f"Resultado pendiente de reenvío: {pendiente}")
+    else:
+        logger.error("Falló el envío de la ventana y no hay una copia local")
 
 
 def _log_fallback(kind: str, payload: dict, log_cfg: dict) -> None:
@@ -461,10 +508,11 @@ def main() -> None:
     )
 
     try:
-        if args.modo == "videos":
-            run_videos_mode(config, notifier)
-        else:
-            run_cameras_mode(config, notifier)
+        with resultados_pendientes.reenvio_automatico(notifier, logging_cfg):
+            if args.modo == "videos":
+                run_videos_mode(config, notifier)
+            else:
+                run_cameras_mode(config, notifier)
     except KeyboardInterrupt:
         logger.info("Detenido por el usuario")
 

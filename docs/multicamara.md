@@ -2,7 +2,7 @@
 
 ## Implementación
 
-El modo cámaras utiliza un supervisor local con procesos independientes de Windows (`spawn`). Cada cámara tiene su propia instancia de YOLO y su propio seguimiento. El límite inicial es de dos cámaras simultáneas; las restantes esperan una plaza. Una transmisión continua ocupa su plaza hasta que se detiene o cambia su configuración. No se incorporaron Redis, Celery ni servicios externos.
+El modo cámaras utiliza un supervisor local con procesos independientes de Windows (`spawn`). Cada cámara tiene su propia instancia de YOLO y su propio seguimiento. El límite base es de tres cámaras simultáneas. Una transmisión continua ocupa su cupo hasta que se detiene o cambia su configuración. Si el hijo no confirma la reserva, termina y el supervisor da prioridad a las demás cámaras. El supervisor puede volver a intentar esa reserva en un ciclo posterior, una vez transcurrido `reintento_seg`.
 
 Cada diez segundos se vuelve a consultar el catálogo. Las cámaras eliminadas o deshabilitadas se detienen y los cambios de fuente, polígono o intervalo reinician únicamente la cámara afectada. Un error al consultar el catálogo no equivale a una lista vacía. Las ventanas de depuración de OpenCV quedan deshabilitadas en los procesos del supervisor.
 
@@ -44,7 +44,7 @@ processing:
   max_gap_seconds: 5
 
 multicamara:
-  max_camaras: 2
+  max_camaras: 3
   actualizar_seg: 10
   reintento_seg: 5
   actividad_seg: 10

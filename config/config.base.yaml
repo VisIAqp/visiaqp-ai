@@ -8,10 +8,7 @@ model:
     - 0
 
 tracker:
-  algorithm: "bytetrack"
-  track_thresh: 0.5
-  track_buffer: 30
-  match_thresh: 0.8
+  config_file: "bytetrack.visiaqp.yaml"
 
 processing:
   resize_width: 960
@@ -20,7 +17,7 @@ processing:
   max_gap_seconds: 5
 
 multicamara:
-  max_camaras: 2
+  max_camaras: 3
   actualizar_seg: 10
   reintento_seg: 5
   actividad_seg: 10
@@ -42,6 +39,7 @@ notifier:
     crear_procesamiento: "/api/procesamientos"
     cerrar_procesamiento: "/api/procesamientos/{id}"
     resultado: "/api/procesamientos/{id}/resultados"
+    recuperar_resultado: "/api/procesamientos/{id}/resultados/recuperar"
     sincronizar_videos: "/api/videos/sincronizar"
     listar_pendientes: "/api/procesamientos/pendientes"
     iniciar_procesamiento: "/api/procesamientos/{id}/iniciar"

@@ -3,22 +3,28 @@ import threading
 
 import numpy as np
 import pytest
+import cv2
 
 import main
-from src.video_source import VideoSource, ErrorTransmision
-from src.supervisor import supervisar
+from src.video_source import VideoSource, ErrorLecturaVideo, ErrorTransmision
+from src.supervisor import SALIDA_REINTENTAR, SALIDA_RESERVA_NO_CONFIRMADA, supervisar, trabajador_camara
 
 
 class Captura:
-    def __init__(self):
+    def __init__(self, total_frames=0):
         self.cola = queue.Queue()
         self.abierta = True
+        self.total_frames = total_frames
 
     def isOpened(self):
         return self.abierta
 
-    def get(self, _):
-        return 30
+    def get(self, propiedad):
+        if propiedad == cv2.CAP_PROP_FPS:
+            return 30
+        if propiedad == cv2.CAP_PROP_FRAME_COUNT:
+            return self.total_frames
+        return 0
 
     def read(self):
         try:
@@ -55,8 +61,9 @@ def test_captura_en_vivo_descarta_frames_pendientes_y_no_confunde_caida_con_fin(
     assert not captura.abierta
 
 
-def test_archivo_usa_tiempo_de_contenido_y_termina_sin_error(monkeypatch):
-    captura = Captura()
+@pytest.mark.parametrize('total_frames', [0, 12])
+def test_archivo_usa_tiempo_de_contenido_y_termina_sin_error(monkeypatch, total_frames):
+    captura = Captura(total_frames)
     for valor in range(12):
         captura.cola.put(imagen(valor))
     captura.cola.put(None)
@@ -65,6 +72,38 @@ def test_archivo_usa_tiempo_de_contenido_y_termina_sin_error(monkeypatch):
         lecturas = list(fuente.frames())
     assert [t for _, t in lecturas] == pytest.approx([0.2, 0.4])
     assert not captura.abierta
+
+
+def test_archivo_vacio_no_termina_con_exito(monkeypatch):
+    captura = Captura()
+    captura.cola.put(None)
+    monkeypatch.setattr('src.video_source.cv2.VideoCapture', lambda *a: captura)
+    with VideoSource('video.mp4') as fuente, pytest.raises(ErrorLecturaVideo, match='ninguna imagen'):
+        list(fuente.frames())
+    assert not captura.abierta
+
+
+def test_archivo_interrumpido_conserva_lecturas_ya_entregadas(monkeypatch):
+    captura = Captura(total_frames=60)
+    captura.cola.put(imagen(1))
+    captura.cola.put(None)
+    monkeypatch.setattr('src.video_source.cv2.VideoCapture', lambda *a: captura)
+    with VideoSource('video.mp4') as fuente:
+        lecturas = fuente.frames()
+        assert next(lecturas)[1] == pytest.approx(1 / 30)
+        with pytest.raises(ErrorLecturaVideo, match='1 de 60 imágenes'):
+            next(lecturas)
+    assert not captura.abierta
+
+
+def test_archivo_mas_corto_que_el_intervalo_de_muestreo_entrega_una_imagen(monkeypatch):
+    captura = Captura(total_frames=1)
+    captura.cola.put(imagen(1))
+    captura.cola.put(None)
+    monkeypatch.setattr('src.video_source.cv2.VideoCapture', lambda *a: captura)
+    with VideoSource('video.mp4', target_fps=5) as fuente:
+        lecturas = list(fuente.frames())
+    assert [t for _, t in lecturas] == pytest.approx([1 / 30])
 
 
 class Proceso:
@@ -124,6 +163,27 @@ def test_fallo_de_catalogo_no_detiene_camaras_y_cambio_reinicia_solo_la_afectada
     assert [p.args[0]['id_camara'] for p in contexto.creados] == [1, 2, 1]
 
 
+@pytest.mark.parametrize('espera', [0, 5])
+@pytest.mark.parametrize('codigo_salida', [SALIDA_RESERVA_NO_CONFIRMADA, SALIDA_REINTENTAR])
+def test_supervisor_libera_cupo_y_reintenta_despues_de_otras_camaras(monkeypatch, espera, codigo_salida):
+    contexto = Contexto()
+    ahora = 0
+
+    def avanzar(segundos):
+        nonlocal ahora
+        ahora += segundos
+        proceso = contexto.creados[-1]
+        proceso.vivo = False
+        if proceso.args[0]['id_camara'] == 1:
+            proceso.exitcode = codigo_salida
+
+    monkeypatch.setattr('src.supervisor.time.monotonic', lambda: ahora)
+    monkeypatch.setattr('src.supervisor.time.sleep', avanzar)
+    config = {'multicamara': {'max_camaras': 1, 'actualizar_seg': 10, 'reintento_seg': espera}}
+    supervisar(config, None, lambda *a: [camara(1), camara(2)], contexto=contexto, max_cycles=3)
+    assert [p.args[0]['id_camara'] for p in contexto.creados] == [1, 2, 1]
+
+
 def test_reserva_rechazada_no_carga_modelo_ni_abre_fuente(monkeypatch):
     class Notificador:
         def create_procesamiento(self, payload):
@@ -132,6 +192,17 @@ def test_reserva_rechazada_no_carga_modelo_ni_abre_fuente(monkeypatch):
         pytest.fail('No debe cargarse el modelo sin reserva')
     monkeypatch.setattr(main, 'PedestrianTracker', prohibido)
     assert main.process_camera(camara(1), {}, Notificador()) == 'reserva_no_confirmada'
+
+
+def test_trabajador_sale_al_no_confirmar_la_reserva(monkeypatch):
+    class Parada(threading.Event):
+        def wait(self, timeout=None):
+            pytest.fail('El hijo debe salir y dejar el reintento al supervisor')
+
+    monkeypatch.setattr(main, 'process_camera', lambda *a, **k: 'reserva_no_confirmada')
+    with pytest.raises(SystemExit) as error:
+        trabajador_camara(camara(1), {}, None, Parada())
+    assert error.value.code == SALIDA_RESERVA_NO_CONFIRMADA
 
 
 def test_error_al_cargar_modelo_cierra_procesamiento_reclamado(monkeypatch):
@@ -154,19 +225,17 @@ def test_error_al_cargar_modelo_cierra_procesamiento_reclamado(monkeypatch):
     assert notificador.cierres[0][1]['estado'] == 'error'
 
 
-def test_trabajador_reconecta_transmision_y_no_repite_archivo(monkeypatch):
-    from src.supervisor import trabajador_camara
+def test_trabajador_delega_reconexion_y_no_repite_archivo(monkeypatch):
     parada = threading.Event()
     llamadas = []
     def procesar(*a, **k):
         llamadas.append(1)
-        if len(llamadas) == 2:
-            parada.set()
         return 'error'
     monkeypatch.setattr(main, 'process_camera', procesar)
-    trabajador_camara(camara(1), {'multicamara': {'reintento_seg': 0}}, None, parada)
-    assert len(llamadas) == 2
-    parada.clear()
+    with pytest.raises(SystemExit) as error:
+        trabajador_camara(camara(1), {}, None, parada)
+    assert error.value.code == SALIDA_REINTENTAR
+    assert len(llamadas) == 1
     llamadas.clear()
     trabajador_camara({**camara(1), 'source': 'video.mp4'}, {}, None, parada)
     assert len(llamadas) == 1
@@ -192,6 +261,7 @@ def test_fallo_de_lectura_en_vivo_cierra_con_error(monkeypatch):
     config['visualizer']['enabled'] = False
     assert main.process_camera({**camara(1), 'source': 0}, config, notificador) == 'error'
     assert notificador.cierres[0]['estado'] == 'error'
+    assert notificador.cierres[0]['codigo_error'] == 'sin_senal'
     assert 'transmisión' in notificador.cierres[0]['mensaje_error']
 
 
@@ -212,7 +282,6 @@ def test_captura_que_no_cierra_exige_reinicio_de_proceso():
 
 
 def test_trabajador_sale_si_captura_no_responde_para_que_supervisor_lo_recree(monkeypatch):
-    from src.supervisor import trabajador_camara
     monkeypatch.setattr(main, 'process_camera', lambda *a, **k: 'reiniciar_proceso')
     with pytest.raises(SystemExit) as error:
         trabajador_camara(camara(1), {}, None, threading.Event())
