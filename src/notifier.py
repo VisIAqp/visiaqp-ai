@@ -46,12 +46,15 @@ class Notifier:
         if api_key:
             self.headers["X-API-Key"] = api_key
 
-    def _request(self, method: str, endpoint: str, payload: dict | None = None) -> _ApiResult:
+    def _request(
+        self, method: str, endpoint: str, payload: dict | None = None, *, intentos: int | None = None
+    ) -> _ApiResult:
         """Ejecuta la request con reintentos y devuelve el resultado completo (incluye el status)."""
         url = f"{self.api_base_url}{endpoint}"
         last_status = None
+        intentos = self.retry_attempts if intentos is None else intentos
 
-        for attempt in range(1, self.retry_attempts + 1):
+        for attempt in range(1, intentos + 1):
             try:
                 response = requests.request(
                     method, url, json=payload, headers=self.headers, timeout=self.timeout_seconds,
@@ -65,18 +68,22 @@ class Notifier:
                 status = e.response.status_code if e.response is not None else None
                 last_status = status
                 if status is not None and 400 <= status < 500 and status not in RETRYABLE_4XX:
-                    detalle = (e.response.text or "")[:200] if e.response is not None else ""
+                    detalle = (e.response.text or "")[:200]
+                    try:
+                        data = e.response.json()
+                    except ValueError:
+                        data = None
                     logger.warning(f"{method} {url} rechazado con {status}; no se reintenta. {detalle}")
-                    return _ApiResult(ok=False, status=status)
-                logger.warning(f"Intento {attempt}/{self.retry_attempts} falló para {method} {url}: {e}")
+                    return _ApiResult(ok=False, status=status, data=data)
+                logger.warning(f"Intento {attempt}/{intentos} falló para {method} {url}: {e}")
 
             except requests.exceptions.RequestException as e:
-                logger.warning(f"Intento {attempt}/{self.retry_attempts} falló para {method} {url}: {e}")
+                logger.warning(f"Intento {attempt}/{intentos} falló para {method} {url}: {e}")
 
-            if attempt < self.retry_attempts:
+            if attempt < intentos:
                 time.sleep(self.retry_backoff_seconds * attempt)
 
-        logger.error(f"No se pudo completar {method} {url} tras {self.retry_attempts} intentos")
+        logger.error(f"No se pudo completar {method} {url} tras {intentos} intentos")
         return _ApiResult(ok=False, status=last_status)
 
     def _request_with_retry(self, method: str, endpoint: str, payload: dict | None = None) -> dict | list | None:
@@ -103,6 +110,9 @@ class Notifier:
                 "nombre": cam.get("nombre", f"Camara {cam['id_camara']}"),
                 "source": cam["url_stream"],
                 "zone_polygon": cam.get("zone_polygon"),
+                "intervalo_muestreo_seg": cam.get("intervalo_muestreo_seg", 60),
+                **({"umbral_confianza": cam["umbral_confianza"]} if cam.get("umbral_confianza") is not None else {}),
+                **({"firma_captura": cam["firma_captura"]} if cam.get("firma_captura") else {}),
             }
             for cam in data
         ]
@@ -124,7 +134,27 @@ class Notifier:
     def send_resultado(self, id_procesamiento: int, resultado) -> bool:
         """Envía el ResultadoDeteccion de una ventana ya cerrada."""
         endpoint = self.endpoints["resultado"].format(id=id_procesamiento)
-        return self._request("POST", endpoint, resultado.to_dict()).ok
+        return self._resultado_confirmado(self._request("POST", endpoint, resultado.to_dict()))
+
+    @staticmethod
+    def _resultado_confirmado(respuesta: _ApiResult) -> bool:
+        if not respuesta.ok or respuesta.status not in {200, 201} or not isinstance(respuesta.data, dict):
+            return False
+        identificador = respuesta.data.get("id_resultado")
+        return type(identificador) is int and identificador > 0
+
+    def reenviar_resultado(self, id_procesamiento: int, datos: dict) -> str:
+        endpoint = self.endpoints.get("recuperar_resultado", f"{self.endpoints['resultado']}/recuperar")
+        respuesta = self._request("POST", endpoint.format(id=id_procesamiento), datos, intentos=1)
+        if self._resultado_confirmado(respuesta):
+            return "confirmado"
+        if respuesta.status in {400, 409, 422}:
+            return "rechazado"
+        if respuesta.status == 404 and isinstance(respuesta.data, dict):
+            detalle = respuesta.data.get("detail")
+            if isinstance(detalle, dict) and detalle.get("codigo") == "procesamiento_no_encontrado":
+                return "rechazado"
+        return "reintentar"
 
     # ---------------- Videos pregrabados ----------------
 
@@ -164,3 +194,7 @@ class Notifier:
         if result.status == 409:
             return "conflict"
         return "error"
+
+    def send_actividad(self, id_procesamiento: int, datos: dict) -> bool:
+        endpoint = self.endpoints.get("actividad", "/api/procesamientos/{id}/actividad")
+        return self._request("PATCH", endpoint.format(id=id_procesamiento), datos).ok

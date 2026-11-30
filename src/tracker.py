@@ -19,6 +19,9 @@ from ultralytics import YOLO
 from loguru import logger
 
 
+DEFAULT_TRACKER_CONFIG = Path(__file__).resolve().parents[1] / "config" / "bytetrack.visiaqp.yaml"
+
+
 @dataclass
 class TrackedDetection:
     """Una detección con identidad persistente entre frames."""
@@ -50,35 +53,26 @@ class PedestrianTracker:
         iou_threshold: float = 0.45,
         classes: List[int] | None = None,
         algorithm: str = "bytetrack",
-        track_thresh: float = 0.5,
-        track_buffer: int = 30,
-        match_thresh: float = 0.8,
+        tracker_config: str | Path | None = None,
     ):
         self.confidence_threshold = confidence_threshold
         self.iou_threshold = iou_threshold
         self.classes = classes or [0]  # 0 = person en COCO
         self.device = device
 
-        # Ultralytics trae dos configs built-in: "bytetrack.yaml" y "botsort.yaml"
-        tracker_map = {
-            "bytetrack": "bytetrack.yaml",
-            "deepsort": "botsort.yaml",  # fallback razonable si se pide deepsort sin instalarlo
-        }
-        self.tracker_config = tracker_map.get(algorithm, "bytetrack.yaml")
         if algorithm == "deepsort":
             logger.warning(
                 "DeepSORT no está instalado como dependencia extra; "
                 "usando BoT-SORT (incluido en Ultralytics) como alternativa."
             )
-
-        # Nota: track_thresh, track_buffer y match_thresh son parámetros de
-        # bytetrack.yaml. Ultralytics no permite pasarlos directo por código
-        # sin generar un YAML custom; se documentan aquí para referencia y
-        # se pueden ajustar creando una copia de bytetrack.yaml si hace falta
-        # afinar el comportamiento más adelante.
-        self.track_thresh = track_thresh
-        self.track_buffer = track_buffer
-        self.match_thresh = match_thresh
+            self.tracker_config = "botsort.yaml"
+        else:
+            config_path = (
+                Path(tracker_config).resolve() if tracker_config is not None else DEFAULT_TRACKER_CONFIG
+            )
+            if not config_path.is_file():
+                raise FileNotFoundError(f"No se encontró el YAML de ByteTrack: {config_path}")
+            self.tracker_config = str(config_path)
 
         weights = Path(weights_path)
         if not weights.exists():
@@ -87,7 +81,7 @@ class PedestrianTracker:
                 f"Ultralytics intentará descargarlo automáticamente."
             )
 
-        logger.info(f"Cargando modelo YOLO para tracking desde {weights_path} (device={device})")
+        logger.info(f"Cargando YOLO desde {weights_path} (device={device}, tracker={self.tracker_config})")
         self.model = YOLO(weights_path)
         self.model.to(device)
 
@@ -163,11 +157,9 @@ class PedestrianTracker:
 
     def window_unique_count(self) -> int:
         """
-        Cantidad de personas únicas vistas SOLO desde que se cerró la
-        última ventana (analyzer.py). Esto es lo que debe usarse para
-        construir el indicador de concentración de cada ventana — a
-        diferencia de total_unique_count(), este número SÍ se resetea
-        y refleja la concentración real de ese periodo puntual.
+        IDs de toda la imagen vistos desde el último reinicio de ventana.
+        No representa ocupación ni filtra el polígono. El analizador mantiene
+        por separado los IDs que realmente aparecen dentro de la zona.
         """
         return len(self._window_track_ids)
 
@@ -184,6 +176,6 @@ class PedestrianTracker:
         self._seen_track_ids.clear()
         self._window_track_ids.clear()
         # Forzar reset del tracker interno de Ultralytics
-        if hasattr(self.model.predictor, "trackers"):
-            self.model.predictor.trackers = None
+        for seguimiento in getattr(self.model.predictor, "trackers", []) or []:
+            seguimiento.reset()
         logger.info("Tracker reiniciado")
